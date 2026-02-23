@@ -48,6 +48,56 @@ const STATUS_CONFIG = {
   red:    { label: "לא יכול",   color: "#DC2626", bg: "#FEF2F2", border: "#FCA5A5", icon: "✗"  },
 };
 
+// ─── Auto-lock hook ────────────────────────────────────────────────────────────
+function useAutoLock(isLoggedIn, onLock, timeoutMs = 3 * 60 * 1000) {
+  const timer = React.useRef(null);
+  const reset = React.useCallback(() => {
+    if (!isLoggedIn) return;
+    clearTimeout(timer.current);
+    timer.current = setTimeout(onLock, timeoutMs);
+  }, [isLoggedIn, onLock, timeoutMs]);
+
+  useEffect(() => {
+    if (!isLoggedIn) { clearTimeout(timer.current); return; }
+    const events = ["touchstart","touchend","mousedown","keydown","scroll"];
+    events.forEach(e => window.addEventListener(e, reset, { passive: true }));
+    reset();
+    return () => {
+      events.forEach(e => window.removeEventListener(e, reset));
+      clearTimeout(timer.current);
+    };
+  }, [isLoggedIn, reset]);
+}
+
+// ─── Monthly summary helpers ───────────────────────────────────────────────────
+function getMonthKey(date) { return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}`; }
+function getMonthLabel(monthKey) {
+  const [y,m] = monthKey.split("-");
+  return new Date(Number(y), Number(m)-1, 1).toLocaleDateString("he-IL", { month: "long", year: "numeric" });
+}
+function computeMonthlySummary(employees, hours) {
+  // Gather all month keys from hours data
+  const monthSet = new Set();
+  employees.forEach(emp => {
+    Object.keys(hours[emp.id] || {}).forEach(dk => {
+      if (hours[emp.id][dk]) monthSet.add(dk.slice(0,7));
+    });
+  });
+  const months = [...monthSet].sort().reverse();
+
+  return months.map(mk => {
+    const empData = employees.map(emp => {
+      const totalHours = Object.entries(hours[emp.id] || {})
+        .filter(([dk]) => dk.startsWith(mk))
+        .reduce((sum, [,h]) => sum + (parseFloat(h) || 0), 0);
+      return { emp, totalHours, totalSalary: totalHours * emp.hourlyRate };
+    });
+    const grandHours  = empData.reduce((s,x) => s + x.totalHours, 0);
+    const grandSalary = empData.reduce((s,x) => s + x.totalSalary, 0);
+    return { monthKey: mk, label: getMonthLabel(mk), empData, grandHours, grandSalary };
+  });
+}
+
 // ─── Design tokens ─────────────────────────────────────────────────────────────
 const C = {
   bg:       "#F5F4F0",     // warm off-white — the "corner" feel
@@ -78,15 +128,26 @@ const fontSans = "-apple-system, 'SF Pro Text', 'Helvetica Neue', sans-serif";
 const GlobalStyles = () => (
   <style>{`
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    body { margin: 0; background: ${C.bg}; font-family: ${fontSans}; }
-    input, button { font-family: ${fontSans}; }
+    html { touch-action: manipulation; }
+    body { margin: 0; background: ${C.bg}; font-family: ${fontSans}; overflow-x: hidden; -webkit-text-size-adjust: 100%; }
+    input, button { font-family: ${fontSans}; font-size: 16px !important; }
+    input[type="number"] { font-size: 16px !important; }
     ::-webkit-scrollbar { width: 0; }
+    /* Smooth scrolling */
+    .scroll-smooth { -webkit-overflow-scrolling: touch; scroll-behavior: smooth; }
+    /* Prevent text selection on buttons */
+    button { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    /* Better button active states on mobile */
+    button:active { opacity: 0.75; }
     @keyframes slideUp { from { opacity:0; transform:translateY(16px); } to { opacity:1; transform:translateY(0); } }
     @keyframes fadeIn  { from { opacity:0; } to { opacity:1; } }
     @keyframes shake   { 0%,100%{transform:translateX(0)} 20%{transform:translateX(-8px)} 40%{transform:translateX(8px)} 60%{transform:translateX(-6px)} 80%{transform:translateX(6px)} }
     @keyframes pop     { 0%{transform:scale(0.95)} 60%{transform:scale(1.03)} 100%{transform:scale(1)} }
     .slide-up { animation: slideUp 0.3s ease both; }
     .fade-in  { animation: fadeIn  0.25s ease both; }
+    /* Lock screen backdrop */
+    @keyframes lockFade { from{opacity:0} to{opacity:1} }
+    .lock-screen { animation: lockFade 0.4s ease both; }
   `}</style>
 );
 
@@ -98,6 +159,7 @@ function Card({ children, style={}, className="" }) {
     </div>
   );
 }
+Card = React.memo(Card);
 
 function Pill({ children, active, color = C.accent, onClick, style={} }) {
   return (
@@ -444,8 +506,44 @@ function ScheduleBuilder({ weekDays, employees, availability, schedule, setSched
   );
 }
 
+// ─── Lock Timer Indicator (shows when close to auto-lock) ──────────────────────
+function LockIndicator({ isLoggedIn }) {
+  const [countdown, setCountdown] = useState(null);
+  const lastActivity = React.useRef(Date.now());
+  const LOCK_MS = 3 * 60 * 1000;
+  const WARN_MS = 30 * 1000; // show warning in last 30s
+
+  useEffect(() => {
+    if (!isLoggedIn) { setCountdown(null); return; }
+    const update = () => {
+      const elapsed = Date.now() - lastActivity.current;
+      const remaining = LOCK_MS - elapsed;
+      if (remaining <= WARN_MS && remaining > 0) {
+        setCountdown(Math.ceil(remaining / 1000));
+      } else {
+        setCountdown(null);
+      }
+    };
+    const reset = () => { lastActivity.current = Date.now(); setCountdown(null); };
+    const events = ["touchstart","mousedown","keydown"];
+    events.forEach(e => window.addEventListener(e, reset, { passive: true }));
+    const iv = setInterval(update, 1000);
+    return () => { events.forEach(e => window.removeEventListener(e, reset)); clearInterval(iv); };
+  }, [isLoggedIn]);
+
+  if (!countdown) return null;
+  return (
+    <div style={{
+      position:"fixed", top:0, left:0, right:0, zIndex:200,
+      background:"#1C1C1E", color:"#fff", textAlign:"center",
+      padding:"10px", fontSize:"0.85rem", fontFamily:fontSans, fontWeight:600,
+    }}>
+      🔒 נועל אוטומטית בעוד {countdown} שניות
+    </div>
+  );
+}
+
 // ─── Login Screen ──────────────────────────────────────────────────────────────
-// ─── Save Status Indicator ─────────────────────────────────────────────────────
 function SaveBadge({ status }) {
   if (status === "idle") return null;
   const cfg = {
@@ -554,19 +652,36 @@ function TabBar({ tabs, active, onSelect }) {
       position:"fixed",bottom:0,left:0,right:0,zIndex:100,
       background:C.surface,borderTop:`1px solid ${C.border}`,
       display:"flex",
-      paddingBottom:"env(safe-area-inset-bottom,0px)",
+      paddingBottom:"env(safe-area-inset-bottom,8px)",
+      backdropFilter:"blur(12px)",
+      WebkitBackdropFilter:"blur(12px)",
     }}>
-      {tabs.map(t=>(
-        <button key={t.id} onClick={()=>onSelect(t.id)} style={{
-          flex:1,padding:"10px 4px 10px",border:"none",background:"transparent",
-          cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:3,
-          color:active===t.id?C.accent:C.text3,transition:"color 0.15s",
-        }}>
-          <span style={{fontSize:"1.4rem",lineHeight:1}}>{t.icon}</span>
-          <span style={{fontSize:"0.65rem",fontWeight:600,fontFamily:fontSans,letterSpacing:"0.2px"}}>{t.label}</span>
-          {active===t.id&&<div style={{width:20,height:2.5,borderRadius:2,background:C.accent,marginTop:1}}/>}
-        </button>
-      ))}
+      {tabs.map(t=>{
+        const isActive = active===t.id;
+        return (
+          <button key={t.id}
+            onClick={()=>onSelect(t.id)}
+            onTouchStart={e=>e.currentTarget.style.transform="scale(0.88)"}
+            onTouchEnd={e=>e.currentTarget.style.transform="scale(1)"}
+            style={{
+              flex:1,padding:"10px 4px 8px",border:"none",background:"transparent",
+              cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:3,
+              color:isActive?C.accent:C.text3,transition:"color 0.12s, transform 0.1s",
+              minHeight:58, WebkitTapHighlightColor:"transparent",
+            }}>
+            <div style={{
+              width:isActive?40:32, height:isActive?28:24,
+              borderRadius:9,
+              background:isActive?C.accentBg:"transparent",
+              display:"flex",alignItems:"center",justifyContent:"center",
+              transition:"all 0.18s",
+            }}>
+              <span style={{fontSize:"1.2rem",lineHeight:1}}>{t.icon}</span>
+            </div>
+            <span style={{fontSize:"0.62rem",fontWeight:isActive?700:500,fontFamily:fontSans,letterSpacing:"0.2px"}}>{t.label}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -583,6 +698,7 @@ function EmployeeView({ emp, today, weekDays, weekOffset, setWeekOffset, calAnch
   return (
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:fontSans,direction:"rtl"}}>
       <GlobalStyles/>
+      <LockIndicator isLoggedIn={true}/>
       {showCal&&<div onClick={()=>setShowCal(false)} style={{position:"fixed",inset:0,zIndex:150}}/>}
 
       {/* Header */}
@@ -618,8 +734,8 @@ function EmployeeView({ emp, today, weekDays, weekOffset, setWeekOffset, calAnch
                     ?<div style={{color:C.text3,fontSize:"0.9rem"}}>לא שובצת למשמרות בשבוע זה</div>
                     :myShifts.map((m,i)=>(
                       <div key={i} style={{padding:"12px 14px",borderRadius:12,background:C.greenBg,border:`1px solid ${C.greenBorder}`,marginBottom:6,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                        <span style={{fontWeight:700,color:C.green,fontFamily:fontSans}}>{m.shift.icon} {m.shift.label}</span>
-                        <span style={{color:C.text2,fontSize:"0.85rem",fontFamily:fontSans}}>{m.day} {formatDate(m.date)}</span>
+                        <span style={{color:C.text2,fontSize:"0.85rem",fontFamily:fontSans}}>{m.shift.icon} {m.shift.label} <span style={{color:C.text3,fontSize:"0.8rem"}}>{m.shift.time}</span></span>
+                        <span style={{fontWeight:700,color:C.green,fontFamily:fontSans}}>{m.day} {formatDate(m.date)}</span>
                       </div>
                     ))
                   }
@@ -741,11 +857,12 @@ function ManagerView({ today, employees, setEmployees, weekDays, weekOffset, set
   const removeEmployee=(id)=>{setEmployees(prev=>prev.filter(e=>e.id!==id));if(selectedEmpId===id)setSelectedEmpId(employees[0]?.id);};
   const saveEmp=()=>{setEmployees(prev=>prev.map(e=>e.id===editingEmp.id?editingEmp:e));setEditingEmp(null);};
 
-  const TABS=[{id:"seder",icon:"📋",label:"סידור"},{id:"shifts",icon:"📅",label:"זמינות"},{id:"hours",icon:"⏱️",label:"שעות"},{id:"employees",icon:"👥",label:"עובדים"},{id:"insights",icon:"🧠",label:"תובנות"},{id:"summary",icon:"📊",label:"סיכום"}];
+  const TABS=[{id:"seder",icon:"📋",label:"סידור"},{id:"shifts",icon:"📅",label:"זמינות"},{id:"hours",icon:"⏱️",label:"שעות"},{id:"employees",icon:"👥",label:"עובדים"},{id:"monthly",icon:"📆",label:"חודשי"},{id:"summary",icon:"📊",label:"סיכום"}];
 
   return (
     <div style={{minHeight:"100vh",background:C.bg,fontFamily:fontSans,direction:"rtl"}}>
       <GlobalStyles/>
+      <LockIndicator isLoggedIn={true}/>
       {showCal&&<div onClick={()=>setShowCal(false)} style={{position:"fixed",inset:0,zIndex:150}}/>}
 
       {/* Header */}
@@ -915,8 +1032,8 @@ function ManagerView({ today, employees, setEmployees, weekDays, weekOffset, set
           </div>
         )}
 
-        {/* INSIGHTS */}
-        {tab==="insights"&&<InsightsTab employees={employees} availability={availability} hours={hours}/>}
+        {/* INSIGHTS → replaced by monthly */}
+        {tab==="monthly"&&<MonthlySummaryTab employees={employees} hours={hours}/>}
 
         {/* SUMMARY */}
         {tab==="summary"&&(
@@ -955,6 +1072,120 @@ function ManagerView({ today, employees, setEmployees, weekDays, weekOffset, set
       </div>
 
       <TabBar tabs={TABS} active={tab} onSelect={setTab}/>
+    </div>
+  );
+}
+
+// ─── Monthly Summary Tab ──────────────────────────────────────────────────────
+function MonthlySummaryTab({ employees, hours }) {
+  const months = useMemo(() => computeMonthlySummary(employees, hours), [employees, hours]);
+  const [openMonth, setOpenMonth] = useState(months[0]?.monthKey || null);
+
+  if (months.length === 0) {
+    return (
+      <div className="fade-in">
+        <Card style={{ textAlign:"center", padding:"40px 20px" }}>
+          <div style={{ fontSize:"2.8rem", marginBottom:14 }}>📆</div>
+          <div style={{ fontWeight:800, color:C.text, fontSize:"1.05rem", fontFamily:fontSans, marginBottom:6 }}>אין נתוני שעות עדיין</div>
+          <div style={{ color:C.text3, fontSize:"0.88rem", fontFamily:fontSans, lineHeight:1.6 }}>
+            הזן שעות עבודה בלשונית ⏱️<br/>והסיכום החודשי יופיע כאן אוטומטית
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  return (
+    <div className="fade-in">
+      <div style={{ marginBottom:18 }}>
+        <h2 style={{ margin:"0 0 4px", color:C.text, fontSize:"1.3rem", fontFamily:font, fontWeight:700 }}>📆 סיכום חודשי</h2>
+        <p style={{ margin:0, color:C.text3, fontSize:"0.85rem", fontFamily:fontSans }}>שעות ושכר לפי עובד ולפי חודש</p>
+      </div>
+
+      {months.map(m => {
+        const isOpen = openMonth === m.monthKey;
+        return (
+          <div key={m.monthKey} style={{ marginBottom:14 }}>
+            {/* Month header — tappable */}
+            <button onClick={() => setOpenMonth(isOpen ? null : m.monthKey)}
+              style={{
+                width:"100%", padding:"16px 18px", borderRadius:isOpen?[16,16,0,0]+"px":"16px",
+                border:`1.5px solid ${isOpen?C.accent:C.border}`,
+                background:isOpen?C.accentBg:C.surface,
+                cursor:"pointer", display:"flex", justifyContent:"space-between", alignItems:"center",
+                fontFamily:fontSans, transition:"all 0.15s",
+                borderBottomLeftRadius:isOpen?0:16, borderBottomRightRadius:isOpen?0:16,
+                WebkitTapHighlightColor:"transparent",
+              }}
+              onTouchStart={e=>e.currentTarget.style.opacity="0.85"}
+              onTouchEnd={e=>e.currentTarget.style.opacity="1"}
+            >
+              <div style={{ textAlign:"right" }}>
+                <div style={{ fontWeight:800, fontSize:"1.05rem", color:isOpen?C.accent:C.text, fontFamily:font }}>{m.label}</div>
+                <div style={{ color:C.text3, fontSize:"0.78rem", marginTop:2 }}>
+                  {m.empData.filter(x=>x.totalHours>0).length} עובדים פעילים
+                </div>
+              </div>
+              <div style={{ textAlign:"left" }}>
+                <div style={{ fontWeight:900, fontSize:"1.2rem", color:isOpen?C.accent:C.blue, fontFamily:fontSans }}>{m.grandHours.toFixed(1)} ש׳</div>
+                <div style={{ fontWeight:700, color:C.green, fontSize:"0.9rem" }}>₪{m.grandSalary.toFixed(0)}</div>
+              </div>
+            </button>
+
+            {/* Month detail */}
+            {isOpen && (
+              <div style={{
+                border:`1.5px solid ${C.accent}`, borderTop:"none",
+                borderBottomLeftRadius:16, borderBottomRightRadius:16,
+                background:C.surface, overflow:"hidden",
+              }} className="slide-up">
+                {/* Employee rows */}
+                {m.empData.map((x, i) => (
+                  <div key={x.emp.id} style={{
+                    padding:"14px 18px",
+                    borderBottom: i < m.empData.length-1 ? `1px solid ${C.border}` : "none",
+                    display:"flex", justifyContent:"space-between", alignItems:"center",
+                    background: x.totalHours === 0 ? C.surface2 : C.surface,
+                    opacity: x.totalHours === 0 ? 0.55 : 1,
+                  }}>
+                    <div>
+                      <div style={{ fontWeight:700, color:C.text, fontSize:"0.95rem", fontFamily:fontSans }}>
+                        👤 {x.emp.name}
+                      </div>
+                      <div style={{ color:C.text3, fontSize:"0.75rem", marginTop:2 }}>
+                        {x.emp.hourlyRate}₪/שעה
+                      </div>
+                    </div>
+                    <div style={{ textAlign:"left" }}>
+                      {x.totalHours > 0 ? (
+                        <>
+                          <div style={{ fontWeight:800, color:C.blue, fontSize:"1.05rem", fontFamily:fontSans }}>{x.totalHours.toFixed(1)} ש׳</div>
+                          <div style={{ fontWeight:700, color:C.green, fontSize:"0.88rem" }}>₪{x.totalSalary.toFixed(0)}</div>
+                        </>
+                      ) : (
+                        <div style={{ color:C.text3, fontSize:"0.82rem" }}>לא עבד</div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+
+                {/* Month total */}
+                <div style={{
+                  padding:"16px 18px",
+                  background:`linear-gradient(135deg,${C.accent},${C.accent2})`,
+                  display:"flex", justifyContent:"space-between", alignItems:"center",
+                }}>
+                  <span style={{ fontWeight:800, color:"#fff", fontFamily:fontSans }}>סה״כ {m.label}</span>
+                  <div style={{ textAlign:"left" }}>
+                    <div style={{ fontWeight:900, color:"#fff", fontSize:"1.2rem", fontFamily:fontSans }}>{m.grandHours.toFixed(1)} שעות</div>
+                    <div style={{ fontWeight:700, color:"rgba(255,255,255,0.88)", fontSize:"0.95rem" }}>₪{m.grandSalary.toFixed(0)}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1312,6 +1543,12 @@ export default function App() {
   const [weekOffset,setWeekOffset] = useState(0);
   const [calAnchor,setCalAnchor]   = useState(today);
   const [schedule,setSchedule]     = useState({});
+
+  const handleLock = React.useCallback(() => {
+    setCurrentUser(null);
+    setView("login");
+  }, []);
+  useAutoLock(view !== "login", handleLock, 3 * 60 * 1000);
   const [publishedSchedule,setPublishedSchedule] = useState({});
   const [shiftNotes,setShiftNotes] = useState({});
   const [businessName,setBusinessName] = useState("הפינה");
